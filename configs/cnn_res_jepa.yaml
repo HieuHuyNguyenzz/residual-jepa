@@ -1,0 +1,20 @@
+method: "cnn_res_jepa"
+
+model:
+  backbone: "resnet18"        # resnet18 | resnet34 | resnet50
+  drop_path_rate: 0.0
+
+predictor:
+  n_layers: 2                 # Lightweight 2-layer Depthwise Separable Conv predictor per stage
+  kernel_size: 3
+  dw_sep_conv: true
+
+res_jepa:
+  ring_radii: [0, 1, 2, 3]    # Concentric expansion across layer1..layer4: 1 -> 9 -> 25 -> 49
+  fusion_mode: "add"          # "add" (residual skip on inner + border reveal) | "concat"
+  stage_weights: [0.1, 0.2, 0.3, 0.4]
+  loss_type: "smooth_l1"      # "smooth_l1" | "mse"
+
+ema:
+  start: 0.996
+  end: 1.0

@@ -1,0 +1,21 @@
+# Virtual environments & Python caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Local dataset caches & experiment outputs
+data_cache/
+runs/
+*.pt
+*.pth
+*.ckpt
+
+# OS & editor files
+.DS_Store
+.vscode/
+.idea/
+*.swp

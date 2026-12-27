@@ -1,0 +1,27 @@
+method: "sjepa"
+
+model:
+  backbone: "vit_tiny"        # vit_tiny | vit_small | vit_base | vit_large
+  patch_size: "auto"
+  drop_path_rate: 0.0
+  predictor_embed_dim: "auto"
+  predictor_depth: 6
+  predictor_num_heads: "auto"
+
+mask:
+  enc_mask_scale: [0.85, 1.0]
+  pred_mask_scale: [0.15, 0.2]
+  aspect_ratio: [0.75, 1.5]
+  num_enc_blocks: 1
+  num_pred_blocks: 4
+  min_keep: 4
+  allow_overlap: false
+
+ema:
+  start: 0.996
+  end: 1.0
+
+stochastic:
+  latent_dim: 64              # Dimension of stochastic latent variable z
+  kl_beta: 0.01               # Weight on KL(q(z|ctx,tgt) || p(z|ctx))
+  kl_warmup_frac: 0.1         # Linear KL warmup over first 10% of steps

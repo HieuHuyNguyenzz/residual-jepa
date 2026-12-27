@@ -1,0 +1,30 @@
+method: "cnn_cjepa"
+
+model:
+  backbone: "resnet18"        # resnet18 | resnet34 | resnet50
+  drop_path_rate: 0.0
+
+predictor:
+  n_layers: 3
+  kernel_size: 3
+  dw_sep_conv: true
+
+mask:
+  strategy: "mixed"
+  mask_ratio: 0.6
+  mixed_multi_block_ratio: 0.75
+  enc_mask_scale: [1.0, 1.0]
+  pred_mask_scale: [0.15, 0.25]
+  aspect_ratio: [0.75, 1.5]
+  num_enc_blocks: 1
+  num_pred_blocks: 4
+  min_keep: 4
+
+ema:
+  start: 0.996
+  end: 1.0
+
+vicreg:
+  var_weight: 0.025           # Paper 25:1 VICReg ratio (lambda=0.001 * 25)
+  cov_weight: 0.001           # Paper 25:1 VICReg ratio (lambda=0.001 * 1)
+  gamma: 1.0

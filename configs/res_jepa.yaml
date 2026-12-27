@@ -1,0 +1,23 @@
+method: "res_jepa"
+
+model:
+  backbone: "vit_tiny"        # vit_tiny | vit_small | vit_base | vit_large
+  patch_size: "auto"          # auto guarantees grid >= 12x12 (48/4->12x12, 96/8->12x12, 224/16->14x14)
+  num_register_tokens: 1      # Learnable [CLS]/register token so Stage 1 (1 patch + [CLS]) has N>=2 for Q/K grads
+  drop_path_rate: 0.0
+  predictor_embed_dim: "auto"
+  predictor_depth: 2          # Lightweight 2-layer Transformer predictor per stage (Pred_k)
+  predictor_num_heads: "auto"
+
+res_jepa:
+  ring_radii: [0, 1, 2, 3]    # Concentric expansion: 1x1 (1) -> 3x3 (9) -> 5x5 (25) -> 7x7 (49) patches
+  fusion_mode: "add"          # "add" (ResNet skip on inner + border concat) | "concat"
+  use_ring_embed: true        # Learnable indicator embedding per newly unveiled border ring
+  predictor_type: "transformer" # "transformer" (unseen outer patches) | "mlp" (global f_0)
+  stage_weights: [0.1, 0.2, 0.3, 0.4]  # Depth-increasing deep supervision weights (lambda_1 < ... < lambda_K)
+  loss_type: "mse"            # "mse" (L2^2 per proposal) | "smooth_l1"
+  max_target_patches: 64      # Cap outer target patches per image for fast training
+
+ema:
+  start: 0.996
+  end: 1.0
