@@ -399,6 +399,9 @@ def run_training(cfg: Dict[str, Any], device_cfg: Optional[DeviceConfig] = None)
             f"Time={final_results['train_time_s']:.1f}s -> {run_dir}"
         )
 
+    if device_cfg.distributed and dist.is_initialized():
+        dist.barrier()
+
     return final_results
 
 

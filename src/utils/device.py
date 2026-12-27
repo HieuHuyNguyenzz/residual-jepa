@@ -76,7 +76,10 @@ def _resolve_precision(device: torch.device, precision: str) -> str:
     precision = (precision or "auto").lower()
     if precision == "auto":
         if device.type == "cuda":
-            return "bf16" if torch.cuda.is_bf16_supported() else "fp16"
+            # Only use bf16 on Ampere+ GPUs (sm >= 8.0) with native BF16 Tensor Cores;
+            # Turing (T4, sm_75) and Pascal (P100, sm_60) are ~3x faster in fp16.
+            major, _ = torch.cuda.get_device_capability(device)
+            return "bf16" if (major >= 8 and torch.cuda.is_bf16_supported()) else "fp16"
         # MPS and CPU are safest and most consistent in fp32 for small benchmarks
         return "fp32"
     if precision == "bf16" and device.type == "cuda" and not torch.cuda.is_bf16_supported():

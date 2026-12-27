@@ -4,6 +4,7 @@ from typing import Callable, Dict, Optional, Tuple
 import numpy as np
 from PIL import Image
 import torch
+import torch.distributed as dist
 from torch.utils.data import DataLoader, Dataset, DistributedSampler
 import torchvision.datasets as tv_datasets
 
@@ -189,14 +190,37 @@ def build_dataloaders(
     seed: int = 42,
     synthetic_samples: int = 256,
 ) -> DatasetBundle:
-    pretrain_ds, eval_train_ds, eval_val_ds, num_classes = _instantiate_datasets(
-        dataset_name=dataset_name,
-        data_dir=data_dir,
-        img_size=img_size,
-        pretrain_transform=pretrain_transform,
-        eval_transform=eval_transform,
-        synthetic_samples=synthetic_samples,
-    )
+    # In DDP, let rank 0 download & extract first so other ranks never read half-extracted files
+    if device_cfg.distributed and dist.is_initialized():
+        if device_cfg.rank == 0:
+            pretrain_ds, eval_train_ds, eval_val_ds, num_classes = _instantiate_datasets(
+                dataset_name=dataset_name,
+                data_dir=data_dir,
+                img_size=img_size,
+                pretrain_transform=pretrain_transform,
+                eval_transform=eval_transform,
+                synthetic_samples=synthetic_samples,
+            )
+            dist.barrier()
+        else:
+            dist.barrier()
+            pretrain_ds, eval_train_ds, eval_val_ds, num_classes = _instantiate_datasets(
+                dataset_name=dataset_name,
+                data_dir=data_dir,
+                img_size=img_size,
+                pretrain_transform=pretrain_transform,
+                eval_transform=eval_transform,
+                synthetic_samples=synthetic_samples,
+            )
+    else:
+        pretrain_ds, eval_train_ds, eval_val_ds, num_classes = _instantiate_datasets(
+            dataset_name=dataset_name,
+            data_dir=data_dir,
+            img_size=img_size,
+            pretrain_transform=pretrain_transform,
+            eval_transform=eval_transform,
+            synthetic_samples=synthetic_samples,
+        )
 
     pin_memory = device_cfg.device.type == "cuda"
     generator = torch.Generator()

@@ -3,6 +3,7 @@
 
 import argparse
 import csv
+import json
 from pathlib import Path
 from typing import Any, Dict, List
 import torch.distributed as dist
@@ -77,6 +78,7 @@ def main() -> None:
     parser.add_argument("--synthetic-samples", type=int, default=256)
     parser.add_argument("--output-dir", type=str, default="runs", help="Root directory for benchmark suites")
     parser.add_argument("--suite-name", type=str, default=None, help="Folder under output-dir to group all benchmark runs")
+    parser.add_argument("--resume", action="store_true", help="Skip methods that already have saved results.json in suite-dir")
     args = parser.parse_args()
 
     if args.methods is not None:
@@ -103,8 +105,36 @@ def main() -> None:
         suite_dir.mkdir(parents=True, exist_ok=True)
     all_results: List[Dict[str, Any]] = []
 
+    def _save_suite_report(rows: List[Dict[str, Any]]) -> str:
+        md_table = format_markdown_table(rows)
+        md_path = suite_dir / "comparison.md"
+        with open(md_path, "w") as f:
+            f.write(
+                f"# Fair JEPA Comparison (`{track}` track | `{args.dataset}` | backbone=`{backbone}` | epochs={args.epochs} | seed={args.seed})\n\n"
+            )
+            f.write(md_table + "\n")
+        csv_path = suite_dir / "comparison.csv"
+        if rows:
+            with open(csv_path, "w", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+                writer.writeheader()
+                writer.writerows(rows)
+        return md_table
+
     try:
         for method in methods:
+            existing_res_path = suite_dir / method / "results.json"
+            if args.resume and existing_res_path.exists():
+                if is_main_process():
+                    with open(existing_res_path, "r") as f:
+                        res = json.load(f)
+                    all_results.append(res)
+                    _save_suite_report(all_results)
+                    print(f"  [RESUME] Loaded existing results for {method} from {existing_res_path}")
+                if device_cfg.distributed and dist.is_initialized():
+                    dist.barrier()
+                continue
+
             cfg = load_config(f"configs/{method}.yaml")
             cfg["seed"] = args.seed
             cfg["device"] = args.device
@@ -132,28 +162,15 @@ def main() -> None:
             res = run_training(cfg, device_cfg=device_cfg)
             if is_main_process():
                 all_results.append(res)
+                # Persist comparison report incrementally after each finished method
+                _save_suite_report(all_results)
 
-        if is_main_process():
-            md_table = format_markdown_table(all_results)
+        if is_main_process() and all_results:
+            md_table = _save_suite_report(all_results)
             print(f"\n================ FAIR JEPA COMPARISON ({track.upper()} TRACK) ================\n")
             print(md_table)
             print()
-
-            md_path = suite_dir / "comparison.md"
-            with open(md_path, "w") as f:
-                f.write(
-                    f"# Fair JEPA Comparison (`{track}` track | `{args.dataset}` | backbone=`{backbone}` | epochs={args.epochs} | seed={args.seed})\n\n"
-                )
-                f.write(md_table + "\n")
-
-            csv_path = suite_dir / "comparison.csv"
-            if all_results:
-                with open(csv_path, "w", newline="") as f:
-                    writer = csv.DictWriter(f, fieldnames=list(all_results[0].keys()))
-                    writer.writeheader()
-                    writer.writerows(all_results)
-
-            print(f"Saved comparison report to:\n  - {md_path}\n  - {csv_path}")
+            print(f"Saved comparison report to:\n  - {suite_dir / 'comparison.md'}\n  - {suite_dir / 'comparison.csv'}")
     finally:
         if device_cfg.distributed and dist.is_initialized():
             dist.destroy_process_group()
