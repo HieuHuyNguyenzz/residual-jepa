@@ -59,7 +59,7 @@ class ResJEPAMethod(BaseJEPAMethod):
         self.num_patches = self.grid_size * self.grid_size
 
         # Context Encoder (ViT split into K residual stage groups) & EMA Target Encoder
-        self.num_register_tokens = int(model_cfg.get("num_register_tokens", 1))
+        self.num_register_tokens = int(model_cfg.get("num_register_tokens", 0))
         self.context_encoder = build_vit(
             name=model_cfg.get("backbone", "vit_tiny"),
             img_size=self.img_size,
@@ -74,21 +74,21 @@ class ResJEPAMethod(BaseJEPAMethod):
         embed_dim = int(self.context_encoder.embed_dim)
         total_depth = len(self.context_encoder.blocks)
 
-        # Ring radii schedule: default [0, 1, 2, 3] -> 1x1 (1), 3x3 (9), 5x5 (25), 7x7 (49)
-        raw_radii = [int(r) for r in res_cfg.get("ring_radii", [0, 1, 2, 3])]
+        # Ring radii schedule: default [1, 2, 3, 4] -> 3x3 (9), 5x5 (25), 7x7 (49), 9x9 (81)
+        raw_radii = [int(r) for r in res_cfg.get("ring_radii", [1, 2, 3, 4])]
         # Ensure largest ring fits strictly inside grid so unseen outer patches remain for target prediction
         max_allowed_r = max(0, (self.grid_size - 2) // 2)
         self.ring_radii = [min(r, max_allowed_r) for r in raw_radii]
         self.num_stages = len(self.ring_radii)
         self.stage_ranges = _split_block_indices(total_depth, self.num_stages)
 
-        # Fusion mode: "add" (inner residual skip + border concat) or "concat" (processed inner + border)
-        self.fusion_mode = str(res_cfg.get("fusion_mode", "add")).lower()
+        # Fusion mode: "concat" (preserves exact EMA activation scale) or "add" (ablation)
+        self.fusion_mode = str(res_cfg.get("fusion_mode", "concat")).lower()
         if self.fusion_mode not in ("add", "concat"):
             raise ValueError(f"fusion_mode must be 'add' or 'concat', got '{self.fusion_mode}'.")
 
-        # Optional learnable ring-level indicator embedding added to newly revealed border tokens
-        self.use_ring_embed = bool(res_cfg.get("use_ring_embed", True))
+        # Optional learnable ring-level indicator embedding (disabled by default for EMA parity)
+        self.use_ring_embed = bool(res_cfg.get("use_ring_embed", False))
         if self.use_ring_embed:
             self.ring_embed = nn.Parameter(torch.zeros(self.num_stages, 1, 1, embed_dim))
             nn.init.normal_(self.ring_embed, std=0.02)
@@ -144,7 +144,7 @@ class ResJEPAMethod(BaseJEPAMethod):
         w_sum = sum(float(w) for w in raw_weights)
         self.stage_weights = [float(w) / w_sum for w in raw_weights]
 
-        self.loss_type = str(res_cfg.get("loss_type", "mse")).lower()  # "mse" (L2^2) or "smooth_l1"
+        self.loss_type = str(res_cfg.get("loss_type", "smooth_l1")).lower()  # "smooth_l1" or "mse"
         self.max_target_patches = int(res_cfg.get("max_target_patches", 64))
 
         self.ema_start = float(ema_cfg.get("start", 0.996))
@@ -195,10 +195,14 @@ class ResJEPAMethod(BaseJEPAMethod):
         n_unseen = int(unseen_mask[0].sum().item())
         target_indices = torch.nonzero(unseen_mask, as_tuple=False)[:, 1].view(batch_size, n_unseen)
 
-        # Optionally subsample a fixed number of unseen target patches per image for fast Transformer predictors
+        # Prefer contiguous nearest outer rings around the visible window instead of scattered patches
         if self.max_target_patches > 0 and n_unseen > self.max_target_patches:
-            perm = torch.rand(batch_size, n_unseen, device=device).argsort(dim=1)[:, : self.max_target_patches]
-            target_indices = torch.gather(target_indices, dim=1, index=perm)
+            ty = target_indices // G
+            tx = target_indices % G
+            cheb = torch.maximum((ty - cy.unsqueeze(1)).abs(), (tx - cx.unsqueeze(1)).abs()).float()
+            # Small random jitter (<0.5) breaks ties uniformly within the outermost partial ring
+            order = (cheb + torch.rand_like(cheb) * 0.5).argsort(dim=1)[:, : self.max_target_patches]
+            target_indices = torch.gather(target_indices, dim=1, index=order)
 
         return stage_new_indices, target_indices
 
