@@ -158,51 +158,43 @@ class ResJEPAMethod(BaseJEPAMethod):
         self, batch_size: int, device: torch.device
     ) -> Tuple[List[torch.Tensor], torch.Tensor]:
         """
-        Sample a random valid center (cy, cx) per image and build:
-          - stage_new_indices: list of K tensors, where stage_new_indices[0] has (B, N_0) seed indices
-            and stage_new_indices[k] has (B, N_k - N_{k-1}) newly revealed border ring indices.
-          - target_indices: (B, N_tgt) patch indices strictly outside the largest context window.
+        Sample an unrestricted random center (cy, cx) anywhere in [0, G-1]^2 and expand
+        concentric visible rings outward by Chebyshev distance so every image has identical
+        per-stage patch counts N_k = (2*r_k + 1)^2 while allowing foreground center objects
+        to fall inside the unseen target region when (cy, cx) is near an edge or corner.
         """
         G = self.grid_size
-        max_r = max(self.ring_radii)
-        low = max_r
-        high = G - max_r  # exclusive upper bound; guaranteed high > low because max_r <= (G-2)//2
+        cy = torch.randint(0, G, (batch_size,), device=device)
+        cx = torch.randint(0, G, (batch_size,), device=device)
 
-        cy = torch.randint(low, high, (batch_size,), device=device)
-        cx = torch.randint(low, high, (batch_size,), device=device)
+        coords = torch.arange(self.num_patches, device=device)
+        py = (coords // G).unsqueeze(0)  # (1, N)
+        px = (coords % G).unsqueeze(0)   # (1, N)
+        dy = (py - cy.unsqueeze(1)).abs().float()  # (B, N)
+        dx = (px - cx.unsqueeze(1)).abs().float()  # (B, N)
 
-        # Precompute relative (dy, dx) offsets for each concentric ring shell
+        # Primary: Chebyshev distance (exact concentric squares in interior & smooth outward rings at edges).
+        # Secondary: tiny Euclidean tie-break + micro-jitter for uniform tie breaking on boundary shells.
+        dist = (
+            torch.maximum(dy, dx)
+            + 1e-3 * (dy.pow(2) + dx.pow(2)).sqrt()
+            + 1e-5 * torch.rand((batch_size, self.num_patches), device=device)
+        )
+        sorted_idx = dist.argsort(dim=1)  # (B, N), nearest to farthest from (cy, cx)
+
         stage_new_indices: List[torch.Tensor] = []
-        prev_offsets = set()
+        prev_count = 0
+        max_visible = self.num_patches - 1  # guarantee >= 1 unseen target patch
         for r in self.ring_radii:
-            cur_offsets = [(dy, dx) for dy in range(-r, r + 1) for dx in range(-r, r + 1)]
-            new_offsets = [off for off in cur_offsets if off not in prev_offsets]
-            prev_offsets.update(cur_offsets)
+            target_count = min((2 * r + 1) ** 2, max_visible)
+            target_count = max(target_count, prev_count)
+            stage_new_indices.append(sorted_idx[:, prev_count:target_count])
+            prev_count = target_count
 
-            if len(new_offsets) == 0:
-                stage_new_indices.append(torch.empty((batch_size, 0), dtype=torch.long, device=device))
-            else:
-                dy_t = torch.tensor([o[0] for o in new_offsets], dtype=torch.long, device=device).unsqueeze(0)
-                dx_t = torch.tensor([o[1] for o in new_offsets], dtype=torch.long, device=device).unsqueeze(0)
-                idx = (cy.unsqueeze(1) + dy_t) * G + (cx.unsqueeze(1) + dx_t)  # (B, N_new)
-                stage_new_indices.append(idx)
-
-        # Target patches: all patches strictly outside the largest visible square
-        all_seen = torch.cat(stage_new_indices, dim=1)  # (B, (2*max_r+1)^2)
-        seen_mask = torch.zeros((batch_size, self.num_patches), dtype=torch.bool, device=device)
-        seen_mask.scatter_(1, all_seen, True)
-        unseen_mask = ~seen_mask  # every row has identical count: G^2 - (2*max_r+1)^2
-        n_unseen = int(unseen_mask[0].sum().item())
-        target_indices = torch.nonzero(unseen_mask, as_tuple=False)[:, 1].view(batch_size, n_unseen)
-
-        # Prefer contiguous nearest outer rings around the visible window instead of scattered patches
-        if self.max_target_patches > 0 and n_unseen > self.max_target_patches:
-            ty = target_indices // G
-            tx = target_indices % G
-            cheb = torch.maximum((ty - cy.unsqueeze(1)).abs(), (tx - cx.unsqueeze(1)).abs()).float()
-            # Small random jitter (<0.5) breaks ties uniformly within the outermost partial ring
-            order = (cheb + torch.rand_like(cheb) * 0.5).argsort(dim=1)[:, : self.max_target_patches]
-            target_indices = torch.gather(target_indices, dim=1, index=order)
+        # Unseen outer patches are already ordered from nearest outer ring outward
+        target_indices = sorted_idx[:, prev_count:]
+        if self.max_target_patches > 0 and target_indices.size(1) > self.max_target_patches:
+            target_indices = target_indices[:, : self.max_target_patches]
 
         return stage_new_indices, target_indices
 
