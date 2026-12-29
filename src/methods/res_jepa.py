@@ -87,6 +87,10 @@ class ResJEPAMethod(BaseJEPAMethod):
         if self.fusion_mode not in ("add", "concat"):
             raise ValueError(f"fusion_mode must be 'add' or 'concat', got '{self.fusion_mode}'.")
 
+        # Depth-aligned ring entry: pass newly revealed border tokens through shared blocks[0..blk_start-1]
+        # independently before fusing at stage k so every token enters blocks[blk_start..] at exact depth blk_start.
+        self.depth_aligned_rings = bool(res_cfg.get("depth_aligned_rings", True))
+
         # Optional learnable ring-level indicator embedding (disabled by default for EMA parity)
         self.use_ring_embed = bool(res_cfg.get("use_ring_embed", False))
         if self.use_ring_embed:
@@ -99,11 +103,13 @@ class ResJEPAMethod(BaseJEPAMethod):
         # context_encoder.norm so it receives gradients (DDP-safe) and EMA-syncs to target_encoder.norm.
         self.stage_norms = nn.ModuleList([nn.LayerNorm(embed_dim, eps=1e-6) for _ in range(max(0, self.num_stages - 1))])
 
-        # Multi-scale layer-wise predictors (Pred_1 ... Pred_K)
+        # Multi-scale layer-wise predictors (default: 1 shared 6-layer Transformer predictor matching I-JEPA
+        # parameter count + learnable per-stage conditioning embedding, or K separate predictors if disabled)
         self.predictor_type = str(res_cfg.get("predictor_type", "transformer")).lower()
+        self.shared_predictor = bool(res_cfg.get("shared_predictor", True))
         raw_pred_dim = model_cfg.get("predictor_embed_dim", "auto")
         pred_embed_dim = max(96, embed_dim // 2) if raw_pred_dim in (None, "auto") else int(raw_pred_dim)
-        pred_depth = int(model_cfg.get("predictor_depth", 2))
+        pred_depth = int(model_cfg.get("predictor_depth", 6))
         raw_pred_heads = model_cfg.get("predictor_num_heads", "auto")
         pred_heads = self.context_encoder.num_heads if raw_pred_heads in (None, "auto") else int(raw_pred_heads)
         if pred_embed_dim % pred_heads != 0:
@@ -111,19 +117,35 @@ class ResJEPAMethod(BaseJEPAMethod):
             pred_embed_dim = (pred_embed_dim // pred_heads) * pred_heads
 
         if self.predictor_type == "transformer":
-            self.predictors = nn.ModuleList(
-                [
-                    vit_predictor(
-                        num_patches=self.num_patches,
-                        embed_dim=embed_dim,
-                        predictor_embed_dim=pred_embed_dim,
-                        depth=pred_depth,
-                        num_heads=pred_heads,
-                    )
-                    for _ in range(self.num_stages)
-                ]
-            )
+            if self.shared_predictor:
+                self.predictor = vit_predictor(
+                    num_patches=self.num_patches,
+                    embed_dim=embed_dim,
+                    predictor_embed_dim=pred_embed_dim,
+                    depth=pred_depth,
+                    num_heads=pred_heads,
+                )
+                self.stage_pred_embed = nn.Parameter(torch.zeros(self.num_stages, 1, 1, pred_embed_dim))
+                nn.init.normal_(self.stage_pred_embed, std=0.02)
+                self.predictors = None
+            else:
+                self.predictor = None
+                self.stage_pred_embed = None
+                self.predictors = nn.ModuleList(
+                    [
+                        vit_predictor(
+                            num_patches=self.num_patches,
+                            embed_dim=embed_dim,
+                            predictor_embed_dim=pred_embed_dim,
+                            depth=pred_depth,
+                            num_heads=pred_heads,
+                        )
+                        for _ in range(self.num_stages)
+                    ]
+                )
         elif self.predictor_type == "mlp":
+            self.predictor = None
+            self.stage_pred_embed = None
             self.predictors = nn.ModuleList(
                 [
                     nn.Sequential(
@@ -248,32 +270,41 @@ class ResJEPAMethod(BaseJEPAMethod):
         raw_inner_so_far: torch.Tensor | None = None
 
         for k in range(self.num_stages):
+            blk_start, blk_end = self.stage_ranges[k]
             new_idx = stage_new_indices[k]
             if new_idx.size(1) > 0:
-                new_tokens = apply_masks(raw_tokens, [new_idx])  # (B, N_new, D)
+                new_raw = apply_masks(raw_tokens, [new_idx])  # (B, N_new, D)
                 if self.ring_embed is not None:
-                    new_tokens = new_tokens + self.ring_embed[k]
+                    new_raw = new_raw + self.ring_embed[k]
+                if self.depth_aligned_rings and blk_start > 0:
+                    # Process newly revealed ring independently through blocks[0..blk_start-1]
+                    # so all tokens entering stage k share identical semantic depth blk_start
+                    new_tokens = new_raw
+                    for pre_idx in range(blk_start):
+                        new_tokens = self.context_encoder.blocks[pre_idx](new_tokens)
+                else:
+                    new_tokens = new_raw
             else:
+                new_raw = None
                 new_tokens = None
 
             if k == 0:
                 patches_k = new_tokens
                 cur_indices = new_idx
-                raw_inner_so_far = new_tokens
+                raw_inner_so_far = new_raw
             else:
                 # Residual fusion of processed inner patch tokens + newly unveiled border context
                 inner = (h_cur + raw_inner_so_far) if self.fusion_mode == "add" else h_cur
                 if new_tokens is not None:
                     patches_k = torch.cat([inner, new_tokens], dim=1)
                     cur_indices = torch.cat([cur_indices, new_idx], dim=1)
-                    raw_inner_so_far = torch.cat([raw_inner_so_far, new_tokens], dim=1)
+                    raw_inner_so_far = torch.cat([raw_inner_so_far, new_raw], dim=1)
                 else:
                     patches_k = inner
 
             # Prepend [CLS]/register tokens before processing stage k blocks
             x_k = torch.cat([regs_cur, patches_k], dim=1) if regs_cur is not None else patches_k
 
-            blk_start, blk_end = self.stage_ranges[k]
             for blk_idx in range(blk_start, blk_end):
                 x_k = self.context_encoder.blocks[blk_idx](x_k)
 
@@ -287,7 +318,15 @@ class ResJEPAMethod(BaseJEPAMethod):
             norm_k = self.context_encoder.norm if k == self.num_stages - 1 else self.stage_norms[k]
             if self.predictor_type == "transformer":
                 h_normed = norm_k(h_cur)
-                pred_k = self.predictors[k](h_normed, [cur_indices], [target_indices])
+                if self.shared_predictor:
+                    pred_k = self.predictor(
+                        h_normed,
+                        [cur_indices],
+                        [target_indices],
+                        cond_embed=self.stage_pred_embed[k],
+                    )
+                else:
+                    pred_k = self.predictors[k](h_normed, [cur_indices], [target_indices])
             else:
                 # Pool [CLS]/register + visible patches when predicting global target f_0
                 pooled_in = norm_k(x_k).mean(dim=1)

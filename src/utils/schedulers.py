@@ -20,6 +20,7 @@ def split_weight_decay_params(
             or "pos_embed" in name
             or "register_tokens" in name
             or "ring_embed" in name
+            or "stage_pred_embed" in name
         ):
             no_decay.append(param)
         else:

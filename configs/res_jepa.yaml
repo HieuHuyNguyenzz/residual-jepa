@@ -3,15 +3,17 @@ method: "res_jepa"
 model:
   backbone: "vit_tiny"        # vit_tiny | vit_small | vit_base | vit_large
   patch_size: "auto"          # auto guarantees grid >= 12x12 (48/4->12x12, 96/8->12x12, 224/16->14x14)
-  num_register_tokens: 0      # Matches all ViT baselines (0); Stage 1 (3x3=9 patches) has full spatial attention
+  num_register_tokens: 0      # Matches all ViT baselines (0)
   drop_path_rate: 0.0
   predictor_embed_dim: "auto"
-  predictor_depth: 2          # Lightweight 2-layer Transformer predictor per stage (Pred_k)
+  predictor_depth: 6          # Matches I-JEPA (6 layers) via weight-shared stage-conditioned predictor
   predictor_num_heads: "auto"
 
 res_jepa:
   ring_radii: [1, 2, 3, 4]    # Concentric expansion: 3x3 (9) -> 5x5 (25) -> 7x7 (49) -> 9x9 (81) patches
-  fusion_mode: "concat"       # "concat" preserves exact Context<->Target EMA activation scale ("add" available for ablation)
+  fusion_mode: "concat"       # Preserves exact Context<->Target EMA activation scale
+  depth_aligned_rings: true   # Align newly revealed rings via shared blocks[0..blk_start-1] before stage fusion
+  shared_predictor: true      # Single 6-layer predictor + learnable stage embedding (~24.19M = exact I-JEPA parity)
   use_ring_embed: false       # Keep Context and Target encoder token distributions strictly aligned for EMA
   predictor_type: "transformer" # "transformer" (contiguous outer targets) | "mlp" (global f_0)
   stage_weights: [0.1, 0.2, 0.3, 0.4]  # Depth-increasing deep supervision weights (lambda_1 < ... < lambda_K)
