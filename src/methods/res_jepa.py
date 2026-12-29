@@ -9,6 +9,7 @@ Res-JEPA (Progressive Context-Expansion JEPA with Deep Target Supervision):
 """
 
 import copy
+import math
 from typing import Any, Dict, List, Tuple
 import torch
 import torch.nn as nn
@@ -168,6 +169,10 @@ class ResJEPAMethod(BaseJEPAMethod):
 
         self.loss_type = str(res_cfg.get("loss_type", "smooth_l1")).lower()  # "smooth_l1" or "mse"
         self.max_target_patches = int(res_cfg.get("max_target_patches", 64))
+        self.target_mode = str(res_cfg.get("target_mode", "blocks")).lower()  # "blocks" or "outer"
+        self.num_target_blocks = int(res_cfg.get("num_target_blocks", 2))
+        self.target_block_scale = tuple(float(x) for x in res_cfg.get("target_block_scale", (0.15, 0.22)))
+        self.target_aspect_ratio = tuple(float(x) for x in res_cfg.get("target_aspect_ratio", (0.75, 1.5)))
 
         self.ema_start = float(ema_cfg.get("start", 0.996))
         self.ema_end = float(ema_cfg.get("end", 1.0))
@@ -176,44 +181,114 @@ class ResJEPAMethod(BaseJEPAMethod):
     def feature_dim(self) -> int:
         return int(self.context_encoder.embed_dim)
 
+    def _sample_target_block_hw(self, device: torch.device) -> Tuple[int, int]:
+        G = self.grid_size
+        r = float(torch.rand(1, device="cpu").item())
+        min_s, max_s = self.target_block_scale
+        area = max(1.0, self.num_patches * (min_s + r * (max_s - min_s)))
+        r_ar = float(torch.rand(1, device="cpu").item())
+        min_ar, max_ar = self.target_aspect_ratio
+        ar = min_ar + r_ar * (max_ar - min_ar)
+        h = max(1, min(int(round(math.sqrt(area * ar))), G - 1))
+        w = max(1, min(int(round(math.sqrt(area / ar))), G - 1))
+        return h, w
+
     def _sample_concentric_masks(
         self, batch_size: int, device: torch.device
     ) -> Tuple[List[torch.Tensor], torch.Tensor]:
         """
-        Sample an unrestricted random center (cy, cx) anywhere in [0, G-1]^2 and expand
-        concentric visible rings outward by Chebyshev distance so every image has identical
-        per-stage patch counts N_k = (2*r_k + 1)^2 while allowing foreground center objects
-        to fall inside the unseen target region when (cy, cx) is near an edge or corner.
+        Build progressive concentric visible ring indices and disjoint target indices:
+          - target_mode == "blocks" (Target-First, default):
+              1) Sample compact rectangular target blocks anywhere on the GxG grid (covering foreground objects).
+              2) Sample a context seed (cy, cx) strictly outside the target union and expand concentric
+                 rings S1 -> ... -> SK outward over non-target patches, progressively closing in around targets.
+          - target_mode == "outer" (ablation):
+              Expand concentric rings from an unrestricted center (cy, cx) and predict unseen outer patches.
         """
         G = self.grid_size
-        cy = torch.randint(0, G, (batch_size,), device=device)
-        cx = torch.randint(0, G, (batch_size,), device=device)
-
         coords = torch.arange(self.num_patches, device=device)
         py = (coords // G).unsqueeze(0)  # (1, N)
         px = (coords % G).unsqueeze(0)   # (1, N)
-        dy = (py - cy.unsqueeze(1)).abs().float()  # (B, N)
-        dx = (px - cx.unsqueeze(1)).abs().float()  # (B, N)
 
-        # Primary: Chebyshev distance (exact concentric squares in interior & smooth outward rings at edges).
-        # Secondary: tiny Euclidean tie-break + micro-jitter for uniform tie breaking on boundary shells.
+        if self.target_mode == "blocks":
+            # 1. Sample compact rectangular target blocks anywhere in [0, G) x [0, G)
+            tgt_mask = torch.zeros((batch_size, G, G), dtype=torch.bool, device=device)
+            for _ in range(max(1, self.num_target_blocks)):
+                bh, bw = self._sample_target_block_hw(device)
+                top = torch.randint(0, G - bh + 1, (batch_size, 1, 1), device=device)
+                left = torch.randint(0, G - bw + 1, (batch_size, 1, 1), device=device)
+                yy = torch.arange(G, device=device).view(1, G, 1)
+                xx = torch.arange(G, device=device).view(1, 1, G)
+                blk = (yy >= top) & (yy < top + bh) & (xx >= left) & (xx < left + bw)
+                tgt_mask = tgt_mask | blk
+
+            tgt_flat = tgt_mask.view(batch_size, self.num_patches)  # (B, N)
+            # Ensure every image keeps enough non-target patches for context and >=1 target patch
+            n_tgt_per_img = tgt_flat.sum(dim=1)
+            min_tgt = int(n_tgt_per_img.min().item())
+            max_tgt = int(n_tgt_per_img.max().item())
+            max_visible = max(1, self.num_patches - max_tgt)
+
+            # Extract uniform (B, min_tgt) target indices per image
+            tgt_priority = torch.where(
+                tgt_flat,
+                torch.rand((batch_size, self.num_patches), device=device),
+                torch.full((batch_size, self.num_patches), 2.0, device=device),
+            )
+            target_indices = tgt_priority.argsort(dim=1)[:, : max(1, min_tgt)]
+
+            # 2. Sample context seed (cy, cx) strictly outside tgt_flat
+            seed_priority = torch.where(
+                ~tgt_flat,
+                torch.rand((batch_size, self.num_patches), device=device),
+                torch.full((batch_size, self.num_patches), 2.0, device=device),
+            )
+            seed_idx = seed_priority.argmin(dim=1)  # (B,)
+            cy = seed_idx // G
+            cx = seed_idx % G
+
+            # 3. Expand concentric rings outward strictly over non-target patches
+            dy = (py - cy.unsqueeze(1)).abs().float()
+            dx = (px - cx.unsqueeze(1)).abs().float()
+            dist = (
+                torch.maximum(dy, dx)
+                + 1e-3 * (dy.pow(2) + dx.pow(2)).sqrt()
+                + 1e-5 * torch.rand((batch_size, self.num_patches), device=device)
+            )
+            dist = dist.masked_fill(tgt_flat, 1e6)
+            sorted_idx = dist.argsort(dim=1)
+
+            stage_new_indices: List[torch.Tensor] = []
+            prev_count = 0
+            for r in self.ring_radii:
+                target_count = min((2 * r + 1) ** 2, max_visible)
+                target_count = max(target_count, prev_count)
+                stage_new_indices.append(sorted_idx[:, prev_count:target_count])
+                prev_count = target_count
+
+            return stage_new_indices, target_indices
+
+        # Legacy "outer" mode: unrestricted center (cy, cx) + unseen outer patches as targets
+        cy = torch.randint(0, G, (batch_size,), device=device)
+        cx = torch.randint(0, G, (batch_size,), device=device)
+        dy = (py - cy.unsqueeze(1)).abs().float()
+        dx = (px - cx.unsqueeze(1)).abs().float()
         dist = (
             torch.maximum(dy, dx)
             + 1e-3 * (dy.pow(2) + dx.pow(2)).sqrt()
             + 1e-5 * torch.rand((batch_size, self.num_patches), device=device)
         )
-        sorted_idx = dist.argsort(dim=1)  # (B, N), nearest to farthest from (cy, cx)
+        sorted_idx = dist.argsort(dim=1)
 
-        stage_new_indices: List[torch.Tensor] = []
+        stage_new_indices = []
         prev_count = 0
-        max_visible = self.num_patches - 1  # guarantee >= 1 unseen target patch
+        max_visible = self.num_patches - 1
         for r in self.ring_radii:
             target_count = min((2 * r + 1) ** 2, max_visible)
             target_count = max(target_count, prev_count)
             stage_new_indices.append(sorted_idx[:, prev_count:target_count])
             prev_count = target_count
 
-        # Unseen outer patches are already ordered from nearest outer ring outward
         target_indices = sorted_idx[:, prev_count:]
         if self.max_target_patches > 0 and target_indices.size(1) > self.max_target_patches:
             target_indices = target_indices[:, : self.max_target_patches]

@@ -15,10 +15,14 @@ res_jepa:
   depth_aligned_rings: true   # Align newly revealed rings via shared blocks[0..blk_start-1] before stage fusion
   shared_predictor: true      # Single 6-layer predictor + learnable stage embedding (~24.19M = exact I-JEPA parity)
   use_ring_embed: false       # Keep Context and Target encoder token distributions strictly aligned for EMA
-  predictor_type: "transformer" # "transformer" (contiguous outer targets) | "mlp" (global f_0)
+  predictor_type: "transformer" # "transformer" (target blocks) | "mlp" (global f_0)
+  target_mode: "blocks"       # "blocks" (Target-First compact blocks on foreground) | "outer" (outer frame)
+  num_target_blocks: 2        # Compact target blocks sampled anywhere (incl. foreground center)
+  target_block_scale: [0.15, 0.22]
+  target_aspect_ratio: [0.75, 1.5]
   stage_weights: [0.1, 0.2, 0.3, 0.4]  # Depth-increasing deep supervision weights (lambda_1 < ... < lambda_K)
   loss_type: "smooth_l1"      # Matches I-JEPA ("smooth_l1" | "mse")
-  max_target_patches: 64      # Contiguous nearest outer ring targets (all 63 outer patches on 12x12)
+  max_target_patches: 64      # Cap used when target_mode="outer"
 
 ema:
   start: 0.996
