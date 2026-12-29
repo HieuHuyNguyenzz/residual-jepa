@@ -10,7 +10,7 @@ model:
   predictor_num_heads: "auto"
 
 res_jepa:
-  ring_radii: [1, 2, 3, 4]    # Concentric expansion: 3x3 (9) -> 5x5 (25) -> 7x7 (49) -> 9x9 (81) patches
+  ring_radii: [1, 2, 3, -1]   # Concentric expansion: 3x3 (9) -> 5x5 (25) -> 7x7 (49) -> all remaining non-target patches (-1 = full)
   fusion_mode: "concat"       # Preserves exact Context<->Target EMA activation scale
   depth_aligned_rings: true   # Align newly revealed rings via shared blocks[0..blk_start-1] before stage fusion
   shared_predictor: true      # Single 6-layer predictor + learnable stage embedding (~24.19M = exact I-JEPA parity)
