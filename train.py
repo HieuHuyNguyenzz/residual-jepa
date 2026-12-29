@@ -63,7 +63,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--pkt-beta", type=float, default=None, help="Override PKT weight beta (for pijepa)")
     parser.add_argument("--res-fusion", type=str, default=None, choices=("add", "concat"), help="Residual fusion mode for res_jepa")
     parser.add_argument("--res-predictor", type=str, default=None, choices=("transformer", "mlp"), help="Stage predictor type for res_jepa")
-    parser.add_argument("--res-radii", type=str, default=None, help="Comma-separated ring radii for res_jepa (e.g. '1,2,3,-1' or '1,2,3,max' or '1,2,3,4')")
+    parser.add_argument("--res-stages", type=int, default=None, help="Number of progressive stages K for res_jepa (context grows k/K: e.g. 4->25-50-75-100%, 5->20-40-60-80-100%)")
     parser.add_argument("--synthetic-samples", type=int, default=None, help="Sample count when dataset=synthetic")
     parser.add_argument("--tensorboard", action="store_true", help="Enable TensorBoard logging")
     return parser
@@ -110,14 +110,8 @@ def apply_cli_overrides(cfg: Dict[str, Any], args: argparse.Namespace) -> Dict[s
         cfg.setdefault("res_jepa", {})["fusion_mode"] = args.res_fusion
     if args.res_predictor is not None:
         cfg.setdefault("res_jepa", {})["predictor_type"] = args.res_predictor
-    if args.res_radii is not None:
-        parsed_radii = []
-        for x in args.res_radii.split(","):
-            tok = x.strip()
-            if not tok:
-                continue
-            parsed_radii.append(-1 if tok.lower() in ("max", "full", "all") else int(tok))
-        cfg.setdefault("res_jepa", {})["ring_radii"] = parsed_radii
+    if args.res_stages is not None:
+        cfg.setdefault("res_jepa", {})["num_stages"] = int(args.res_stages)
     if args.synthetic_samples is not None:
         cfg["data"]["synthetic_samples"] = args.synthetic_samples
     if args.tensorboard:

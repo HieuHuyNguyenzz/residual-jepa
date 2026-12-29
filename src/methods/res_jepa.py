@@ -1,12 +1,13 @@
 """
 Res-JEPA (Progressive Context-Expansion JEPA with Deep Supervision):
-  - Target-First Progressive Expansion: samples compact semantic target blocks first, then
-    grows concentric context rings outward from an exterior 3x3 seed across K=4 stages:
-    9 -> 25 -> 49 -> all remaining non-target patches (r = [1, 2, 3, max]).
+  - Target-First Proportional Expansion: samples compact semantic target blocks first, then
+    grows concentric context rings outward across K residual stages using uniform fractions
+    p_k = k / K of all non-target patches (e.g. 25% -> 50% -> 75% -> 100% for K=4,
+    20% -> 40% -> 60% -> 80% -> 100% for K=5), completely resolution- and grid-agnostic.
   - Depth-Aligned Ring Entry: newly unveiled rings traverse shared preceding blocks[0..b_k-1]
     independently before clean concatenation so every token matches dense EMA depth & scale.
-  - Weight-Shared 6-layer Stage-Conditioned Predictor with depth-increasing deep supervision
-    weights (lambda_1 < ... < lambda_K) against a stop-gradient EMA Target Encoder.
+  - Weight-Shared 6-layer Stage-Conditioned Predictor with linear depth-increasing supervision
+    weights lambda_k = 2k / (K*(K+1)) against a stop-gradient EMA Target Encoder.
 """
 
 import copy
@@ -76,20 +77,11 @@ class ResJEPAMethod(BaseJEPAMethod):
         embed_dim = int(self.context_encoder.embed_dim)
         total_depth = len(self.context_encoder.blocks)
 
-        # Ring radii schedule: default [1, 2, 3, -1] -> 3x3 (9), 5x5 (25), 7x7 (49), all remaining non-target patches
-        # A negative value or "max" means expand to all available non-target patches (clamped safely in "outer" mode).
-        raw_radii_cfg = res_cfg.get("ring_radii", [1, 2, 3, -1])
-        max_allowed_r = max(0, (self.grid_size - 2) // 2)
-        self.ring_radii: List[int] = []
-        for r in raw_radii_cfg:
-            if isinstance(r, str) and r.strip().lower() in ("max", "full", "all"):
-                self.ring_radii.append(-1)
-            else:
-                r_int = int(r)
-                self.ring_radii.append(-1 if (r_int < 0 or r_int >= self.grid_size) else r_int)
-        self._max_allowed_r = max_allowed_r
-        self.num_stages = len(self.ring_radii)
+        # Progressive stages K: context expands uniformly as p_k = k / K of all non-target patches
+        # (e.g. K=4 -> 25%-50%-75%-100%; K=5 -> 20%-40%-60%-80%-100%), resolution- and grid-agnostic.
+        self.num_stages = int(res_cfg.get("num_stages", 4))
         self.stage_ranges = _split_block_indices(total_depth, self.num_stages)
+        self.stage_fractions = [(k + 1) / self.num_stages for k in range(self.num_stages)]
 
         # Fusion mode: "concat" (preserves exact EMA activation scale) or "add" (ablation)
         self.fusion_mode = str(res_cfg.get("fusion_mode", "concat")).lower()
@@ -168,9 +160,9 @@ class ResJEPAMethod(BaseJEPAMethod):
         else:
             raise ValueError(f"predictor_type must be 'transformer' or 'mlp', got '{self.predictor_type}'.")
 
-        # Deep supervision weights: lambda_1 < lambda_2 < ... < lambda_K (normalized to sum to 1)
-        raw_weights = res_cfg.get("stage_weights", None)
-        if raw_weights is None or len(raw_weights) != self.num_stages:
+        # Deep supervision weights: lambda_k = 2k / (K*(K+1)) when "auto"/None (e.g. [0.1, 0.2, 0.3, 0.4] for K=4)
+        raw_weights = res_cfg.get("stage_weights", "auto")
+        if raw_weights in (None, "auto") or not isinstance(raw_weights, (list, tuple)) or len(raw_weights) != self.num_stages:
             raw_weights = [float(i + 1) for i in range(self.num_stages)]
         w_sum = sum(float(w) for w in raw_weights)
         self.stage_weights = [float(w) / w_sum for w in raw_weights]
@@ -268,8 +260,11 @@ class ResJEPAMethod(BaseJEPAMethod):
 
             stage_new_indices: List[torch.Tensor] = []
             prev_count = 0
-            for r in self.ring_radii:
-                target_count = max_visible if r < 0 else min((2 * r + 1) ** 2, max_visible)
+            for k, frac in enumerate(self.stage_fractions):
+                if k == self.num_stages - 1:
+                    target_count = max_visible
+                else:
+                    target_count = max(1, min(int(round(frac * max_visible)), max_visible))
                 target_count = max(target_count, prev_count)
                 stage_new_indices.append(sorted_idx[:, prev_count:target_count])
                 prev_count = target_count
@@ -290,10 +285,9 @@ class ResJEPAMethod(BaseJEPAMethod):
 
         stage_new_indices = []
         prev_count = 0
-        max_visible = self.num_patches - 1
-        for r in self.ring_radii:
-            eff_r = self._max_allowed_r if r < 0 else min(r, self._max_allowed_r)
-            target_count = min((2 * eff_r + 1) ** 2, max_visible)
+        max_visible = max(self.num_stages, int(round(0.6 * self.num_patches)))
+        for k, frac in enumerate(self.stage_fractions):
+            target_count = max_visible if k == self.num_stages - 1 else max(1, int(round(frac * max_visible)))
             target_count = max(target_count, prev_count)
             stage_new_indices.append(sorted_idx[:, prev_count:target_count])
             prev_count = target_count

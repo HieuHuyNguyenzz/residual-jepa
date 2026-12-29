@@ -10,9 +10,12 @@ predictor:
   dw_sep_conv: true
 
 res_jepa:
-  ring_radii: [0, 1, 2, 3]    # Concentric expansion across layer1..layer4: 1 -> 9 -> 25 -> 49
+  num_stages: 4               # 4 ResNet stages (layer1..layer4): uniform context k/K (25% -> 50% -> 75% -> 100% of non-target)
+  num_target_blocks: 2
+  target_block_scale: [0.15, 0.22]
+  target_aspect_ratio: [0.75, 1.5]
   fusion_mode: "add"          # "add" (residual skip on inner + border reveal) | "concat"
-  stage_weights: [0.1, 0.2, 0.3, 0.4]
+  stage_weights: "auto"       # Auto linear weights lambda_k = 2k/(K*(K+1)) -> [0.1, 0.2, 0.3, 0.4]
   loss_type: "smooth_l1"      # "smooth_l1" | "mse"
 
 ema:

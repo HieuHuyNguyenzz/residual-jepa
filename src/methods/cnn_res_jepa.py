@@ -70,10 +70,10 @@ class CNNResJEPAMethod(BaseJEPAMethod):
                 m.drop_prob = 0.0
         self.context_encoder = dense_model_to_sparse(dense_backbone)
 
-        # Ring radii for the 4 ResNet stages: default [0, 1, 2, 3] -> 1 -> 9 -> 25 -> 49
-        self.ring_radii = [int(r) for r in res_cfg.get("ring_radii", [0, 1, 2, 3])]
-        if len(self.ring_radii) != self.num_stages:
-            raise ValueError(f"cnn_res_jepa expects 4 ring_radii matching layer1..layer4, got {self.ring_radii}")
+        # Target-First proportional context expansion across layer1..layer4 (25% -> 50% -> 75% -> 100% non-target)
+        self.num_target_blocks = int(res_cfg.get("num_target_blocks", 2))
+        self.target_block_scale = tuple(float(x) for x in res_cfg.get("target_block_scale", (0.15, 0.22)))
+        self.target_aspect_ratio = tuple(float(x) for x in res_cfg.get("target_aspect_ratio", (0.75, 1.5)))
 
         self.fusion_mode = str(res_cfg.get("fusion_mode", "add")).lower()
         if self.fusion_mode not in ("add", "concat"):
@@ -125,7 +125,9 @@ class CNNResJEPAMethod(BaseJEPAMethod):
             ]
         )
 
-        raw_weights = res_cfg.get("stage_weights", [0.1, 0.2, 0.3, 0.4])
+        raw_weights = res_cfg.get("stage_weights", "auto")
+        if raw_weights in (None, "auto") or not isinstance(raw_weights, (list, tuple)) or len(raw_weights) != self.num_stages:
+            raw_weights = [float(i + 1) for i in range(self.num_stages)]
         w_sum = sum(float(w) for w in raw_weights)
         self.stage_weights = [float(w) / w_sum for w in raw_weights]
         self.loss_type = str(res_cfg.get("loss_type", "smooth_l1")).lower()
@@ -159,13 +161,16 @@ class CNNResJEPAMethod(BaseJEPAMethod):
             probe_features = tgt_map.mean(dim=(2, 3)).detach()
             tgt_norm = F.normalize(tgt_map, dim=1)
 
-        # 2. Concentric 2D masks (1x1 -> 3x3 -> 5x5 -> 7x7) + strictly outer target_mask
+        # 2. Target-First proportional 2D masks (25% -> 50% -> 75% -> 100% of non-target) + compact target_mask
         ring_masks, target_mask = sample_concentric_spatial_masks(
             batch_size=B,
             grid_h=self.fmap_h,
             grid_w=self.fmap_w,
-            ring_radii=self.ring_radii,
+            num_stages=self.num_stages,
             device=device,
+            num_target_blocks=self.num_target_blocks,
+            target_block_scale=self.target_block_scale,
+            target_aspect_ratio=self.target_aspect_ratio,
         )
 
         # 3. Compute sparse stem features strictly inside max visible window (zero target leakage)

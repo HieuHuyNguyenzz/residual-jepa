@@ -10,7 +10,7 @@ model:
   predictor_num_heads: "auto"
 
 res_jepa:
-  ring_radii: [1, 2, 3, -1]   # Concentric expansion: 3x3 (9) -> 5x5 (25) -> 7x7 (49) -> all remaining non-target patches (-1 = full)
+  num_stages: 4               # K stages -> uniform proportional context k/K (25% -> 50% -> 75% -> 100% of non-target)
   fusion_mode: "concat"       # Preserves exact Context<->Target EMA activation scale
   depth_aligned_rings: true   # Align newly revealed rings via shared blocks[0..blk_start-1] before stage fusion
   shared_predictor: true      # Single 6-layer predictor + learnable stage embedding (~24.19M = exact I-JEPA parity)
@@ -20,7 +20,7 @@ res_jepa:
   num_target_blocks: 2        # Compact target blocks sampled anywhere (incl. foreground center)
   target_block_scale: [0.15, 0.22]
   target_aspect_ratio: [0.75, 1.5]
-  stage_weights: [0.1, 0.2, 0.3, 0.4]  # Depth-increasing deep supervision weights (lambda_1 < ... < lambda_K)
+  stage_weights: "auto"       # Linear depth weights lambda_k = 2k / (K*(K+1)), e.g. [0.1, 0.2, 0.3, 0.4] for K=4
   loss_type: "smooth_l1"      # Matches I-JEPA ("smooth_l1" | "mse")
   max_target_patches: 64      # Cap used when target_mode="outer"
 

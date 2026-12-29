@@ -145,24 +145,69 @@ def sample_concentric_spatial_masks(
     batch_size: int,
     grid_h: int,
     grid_w: int,
-    ring_radii: List[int],
+    num_stages: int,
     device: torch.device,
+    num_target_blocks: int = 2,
+    target_block_scale: Tuple[float, float] = (0.15, 0.22),
+    target_aspect_ratio: Tuple[float, float] = (0.75, 1.5),
 ) -> Tuple[List[torch.Tensor], torch.Tensor]:
     """
-    Sample concentric 2D boolean masks of shape (B, 1, grid_h, grid_w) for CNN-Res-JEPA:
-      - ring_masks[k]: visible region at stage k (1x1 -> 3x3 -> 5x5 -> 7x7)
-      - target_mask: unseen outer region strictly outside the largest ring
+    Target-First proportional 2D masks of shape (B, 1, grid_h, grid_w) for CNN-Res-JEPA:
+      1) Sample compact rectangular target blocks T anywhere on the HxW grid.
+      2) Sample a context seed strictly outside T and grow concentric visible masks uniformly
+         by stage fraction p_k = k / K (25% -> 50% -> 75% -> 100% of all non-target cells).
     """
-    max_r = min(max(ring_radii), max(0, (min(grid_h, grid_w) - 2) // 2))
-    cy = torch.randint(max_r, grid_h - max_r, (batch_size,), device=device)
-    cx = torch.randint(max_r, grid_w - max_r, (batch_size,), device=device)
+    num_cells = grid_h * grid_w
+    tgt_mask = torch.zeros((batch_size, grid_h, grid_w), dtype=torch.bool, device=device)
+    min_s, max_s = target_block_scale
+    min_ar, max_ar = target_aspect_ratio
+    for _ in range(max(1, num_target_blocks)):
+        r = float(torch.rand(1, device="cpu").item())
+        area = max(1.0, num_cells * (min_s + r * (max_s - min_s)))
+        r_ar = float(torch.rand(1, device="cpu").item())
+        ar = min_ar + r_ar * (max_ar - min_ar)
+        bh = max(1, min(int(round(math.sqrt(area * ar))), grid_h - 1))
+        bw = max(1, min(int(round(math.sqrt(area / ar))), grid_w - 1))
+        top = torch.randint(0, grid_h - bh + 1, (batch_size, 1, 1), device=device)
+        left = torch.randint(0, grid_w - bw + 1, (batch_size, 1, 1), device=device)
+        yy = torch.arange(grid_h, device=device).view(1, grid_h, 1)
+        xx = torch.arange(grid_w, device=device).view(1, 1, grid_w)
+        tgt_mask = tgt_mask | ((yy >= top) & (yy < top + bh) & (xx >= left) & (xx < left + bw))
 
-    yy = torch.arange(grid_h, device=device).view(1, grid_h, 1)
-    xx = torch.arange(grid_w, device=device).view(1, 1, grid_w)
-    dy = (yy - cy.view(batch_size, 1, 1)).abs()
-    dx = (xx - cx.view(batch_size, 1, 1)).abs()
-    chebyshev = torch.maximum(dy, dx)  # (B, H, W)
+    tgt_flat = tgt_mask.view(batch_size, num_cells)
+    non_tgt_counts = (~tgt_flat).sum(dim=1)  # (B,)
 
-    ring_masks = [(chebyshev <= min(r, max_r)).unsqueeze(1) for r in ring_radii]
-    target_mask = ~ring_masks[-1]
+    seed_prio = torch.where(
+        ~tgt_flat,
+        torch.rand((batch_size, num_cells), device=device),
+        torch.full((batch_size, num_cells), 2.0, device=device),
+    )
+    seed_idx = seed_prio.argmin(dim=1)
+    cy = seed_idx // grid_w
+    cx = seed_idx % grid_w
+
+    coords = torch.arange(num_cells, device=device)
+    py = (coords // grid_w).unsqueeze(0)
+    px = (coords % grid_w).unsqueeze(0)
+    dy = (py - cy.unsqueeze(1)).abs().float()
+    dx = (px - cx.unsqueeze(1)).abs().float()
+    dist = (
+        torch.maximum(dy, dx)
+        + 1e-3 * (dy.pow(2) + dx.pow(2)).sqrt()
+        + 1e-5 * torch.rand((batch_size, num_cells), device=device)
+    )
+    dist = dist.masked_fill(tgt_flat, 1e6)
+    ranks = dist.argsort(dim=1).argsort(dim=1)  # rank 0..(N-1) per image
+
+    ring_masks: List[torch.Tensor] = []
+    for k in range(num_stages):
+        if k == num_stages - 1:
+            vis_flat = ~tgt_flat
+        else:
+            frac = (k + 1) / num_stages
+            cutoff = (non_tgt_counts.float() * frac).round().long().clamp(min=1)
+            vis_flat = (~tgt_flat) & (ranks < cutoff.unsqueeze(1))
+        ring_masks.append(vis_flat.view(batch_size, 1, grid_h, grid_w))
+
+    target_mask = tgt_mask.unsqueeze(1)
     return ring_masks, target_mask
