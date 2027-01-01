@@ -80,7 +80,20 @@ class ResJEPAMethod(BaseJEPAMethod):
         # Progressive stages K: context expands uniformly as p_k = k / K of all non-target patches
         # (e.g. K=4 -> 25%-50%-75%-100%; K=5 -> 20%-40%-60%-80%-100%), resolution- and grid-agnostic.
         self.num_stages = int(res_cfg.get("num_stages", 4))
-        self.stage_ranges = _split_block_indices(total_depth, self.num_stages)
+        self.encoder_mode = str(res_cfg.get("encoder_mode", "split")).lower()
+        if self.encoder_mode not in ("split", "loop"):
+            raise ValueError(f"encoder_mode must be 'split' or 'loop', got '{self.encoder_mode}'.")
+        if self.encoder_mode == "split":
+            self.stage_ranges = _split_block_indices(total_depth, self.num_stages)
+            self.loop_gate = None
+        else:
+            # Backbone-agnostic loop mode: run the full encoder (0..total_depth) at every stage k
+            self.stage_ranges = [(0, total_depth) for _ in range(self.num_stages)]
+            self.loop_gate = (
+                nn.Parameter(torch.full((1, 1, embed_dim), 0.1))
+                if self.num_stages > 1
+                else None
+            )
         self.stage_fractions = [(k + 1) / self.num_stages for k in range(self.num_stages)]
 
         # Fusion mode: "concat" (preserves exact EMA activation scale) or "add" (ablation)
@@ -354,7 +367,7 @@ class ResJEPAMethod(BaseJEPAMethod):
                 new_raw = apply_masks(raw_tokens, [new_idx])  # (B, N_new, D)
                 if self.ring_embed is not None:
                     new_raw = new_raw + self.ring_embed[k]
-                if self.depth_aligned_rings and blk_start > 0:
+                if self.encoder_mode == "split" and self.depth_aligned_rings and blk_start > 0:
                     # Process newly revealed ring independently through blocks[0..blk_start-1]
                     # so all tokens entering stage k share identical semantic depth blk_start
                     new_tokens = new_raw
@@ -372,7 +385,11 @@ class ResJEPAMethod(BaseJEPAMethod):
                 raw_inner_so_far = new_raw
             else:
                 # Residual fusion of processed inner patch tokens + newly unveiled border context
-                inner = (h_cur + raw_inner_so_far) if self.fusion_mode == "add" else h_cur
+                if self.encoder_mode == "loop":
+                    h_norm = F.layer_norm(h_cur, (h_cur.size(-1),))
+                    inner = raw_inner_so_far + self.loop_gate * h_norm
+                else:
+                    inner = (h_cur + raw_inner_so_far) if self.fusion_mode == "add" else h_cur
                 if new_tokens is not None:
                     patches_k = torch.cat([inner, new_tokens], dim=1)
                     cur_indices = torch.cat([cur_indices, new_idx], dim=1)

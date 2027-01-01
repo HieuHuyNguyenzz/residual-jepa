@@ -64,6 +64,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--res-fusion", type=str, default=None, choices=("add", "concat"), help="Residual fusion mode for res_jepa")
     parser.add_argument("--res-predictor", type=str, default=None, choices=("transformer", "mlp"), help="Stage predictor type for res_jepa")
     parser.add_argument("--res-stages", type=int, default=None, help="Number of progressive stages K for res_jepa (context grows k/K: e.g. 4->25-50-75-100%, 5->20-40-60-80-100%)")
+    parser.add_argument("--res-encoder-mode", type=str, default=None, choices=("split", "loop"), help="Encoder execution mode for res_jepa ('split' stage-wise 1x pass | 'loop' backbone-agnostic full-encoder loop)")
     parser.add_argument("--synthetic-samples", type=int, default=None, help="Sample count when dataset=synthetic")
     parser.add_argument("--tensorboard", action="store_true", help="Enable TensorBoard logging")
     return parser
@@ -112,6 +113,8 @@ def apply_cli_overrides(cfg: Dict[str, Any], args: argparse.Namespace) -> Dict[s
         cfg.setdefault("res_jepa", {})["predictor_type"] = args.res_predictor
     if args.res_stages is not None:
         cfg.setdefault("res_jepa", {})["num_stages"] = int(args.res_stages)
+    if args.res_encoder_mode is not None:
+        cfg.setdefault("res_jepa", {})["encoder_mode"] = args.res_encoder_mode
     if args.synthetic_samples is not None:
         cfg["data"]["synthetic_samples"] = args.synthetic_samples
     if args.tensorboard:

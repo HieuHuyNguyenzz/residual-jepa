@@ -10,6 +10,7 @@ model:
   predictor_num_heads: "auto"
 
 res_jepa:
+  encoder_mode: "split"       # "split" (1x forward, stage-split) | "loop" (backbone-agnostic full-encoder loop)
   num_stages: 4               # K stages -> uniform proportional context k/K (25% -> 50% -> 75% -> 100% of non-target)
   fusion_mode: "concat"       # Preserves exact Context<->Target EMA activation scale
   depth_aligned_rings: true   # Align newly revealed rings via shared blocks[0..blk_start-1] before stage fusion
